@@ -229,3 +229,288 @@
   </div>
 </div>
 <div class="toast" id="toast"></div>
+<script type="module">
+import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-app.js";
+import { getAuth, signInWithEmailAndPassword, onAuthStateChanged, signOut } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-auth.js";
+import { getFirestore, doc, setDoc, deleteDoc, collection, getDocs, onSnapshot } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-firestore.js";
+
+const firebaseConfig = {
+  apiKey: "AIzaSyBKSzI5TCB-ZgOESoFNWk04YdnmVkm7NeU",
+  authDomain: "my-vault-e5a4b.firebaseapp.com",
+  projectId: "my-vault-e5a4b",
+  storageBucket: "my-vault-e5a4b.firebasestorage.app",
+  messagingSenderId: "778485168732",
+  appId: "1:778485168732:web:26088d14cbeae862fbc499"
+};
+
+const app = initializeApp(firebaseConfig);
+const auth = getAuth(app);
+const db = getFirestore(app);
+
+var vaultData=[],currentFilter='all',currentSearch='',editingId=null,currentDetailId=null,currentUserId=null,unsubscribe=null;
+
+const fieldConfigs={
+  password:[{id:'username',label:'Username / Email',type:'text',placeholder:'user@email.com'},{id:'password',label:'Password',type:'password',placeholder:'••••••••'},{id:'url',label:'Website URL',type:'text',placeholder:'https://'},{id:'notes',label:'Notes',type:'textarea',placeholder:'Notes...'}],
+  note:[{id:'content',label:'Note',type:'textarea',placeholder:'Yahan likhein...'}],
+  card:[{id:'number',label:'Card Number',type:'text',placeholder:'1234 5678 9012 3456'},{id:'holder',label:'Cardholder Name',type:'text',placeholder:'AAPKA NAAM'},{id:'expiry',label:'Expiry MM/YY',type:'text',placeholder:'12/27'},{id:'cvv',label:'CVV',type:'password',placeholder:'•••'},{id:'pin',label:'PIN',type:'password',placeholder:'••••'}],
+  secret:[{id:'secret',label:'Secret Content',type:'textarea',placeholder:'Jo bhi secret hai...'}]
+};
+const typeIcons={password:'🔑',note:'📝',card:'💳',secret:'🤫'};
+const typeLabels={password:'Password',note:'Note',card:'Card',secret:'Secret'};
+
+window.doLogin=async function(){
+  const email=document.getElementById('loginEmail').value.trim();
+  const pass=document.getElementById('loginPass').value;
+  if(!email||!pass)return showLoginError('Email aur password dono daalo!');
+  const btn=document.getElementById('loginBtn');
+  btn.disabled=true;btn.textContent='⏳ Login ho raha hai...';
+  try{
+    await signInWithEmailAndPassword(auth,email,pass);
+    showLoginError('');
+  }catch(e){
+    btn.disabled=false;btn.textContent='🔓 Login Karo';
+    if(e.code==='auth/wrong-password'||e.code==='auth/invalid-credential')showLoginError('❌ Galat email ya password!');
+    else if(e.code==='auth/too-many-requests')showLoginError('❌ Bahut zyada tries! Baad mein try karo.');
+    else showLoginError('❌ Login fail! Internet check karo.');
+  }
+};
+
+window.lockVault=async function(){
+  if(unsubscribe){unsubscribe();unsubscribe=null;}
+  vaultData=[];currentUserId=null;
+  await signOut(auth);
+  document.getElementById('app').style.display='none';
+  document.getElementById('lockScreen').style.display='flex';
+  document.getElementById('loginEmail').value='';
+  document.getElementById('loginPass').value='';
+  showLoginError('');
+  showToast('👋 Logout ho gaya!','success');
+};
+
+onAuthStateChanged(auth,async function(user){
+  document.getElementById('loadingOverlay').style.display='none';
+  if(user){
+    currentUserId=user.uid;
+    document.getElementById('lockScreen').style.display='none';
+    document.getElementById('app').style.display='flex';
+    startRealtimeSync();
+  }else{
+    document.getElementById('lockScreen').style.display='flex';
+    document.getElementById('app').style.display='none';
+  }
+});
+
+function startRealtimeSync(){
+  if(unsubscribe)unsubscribe();
+  const colRef=collection(db,'users',currentUserId,'vault');
+  unsubscribe=onSnapshot(colRef,function(snapshot){
+    vaultData=[];
+    snapshot.forEach(function(d){vaultData.push(d.data());});
+    renderItems();updateStats();
+  });
+}
+
+async function saveToFirebase(item){
+  const ref=doc(db,'users',currentUserId,'vault',item.id);
+  await setDoc(ref,item);
+}
+
+async function deleteFromFirebase(id){
+  const ref=doc(db,'users',currentUserId,'vault',id);
+  await deleteDoc(ref);
+}
+
+window.saveItem=async function(){
+  const title=document.getElementById('itemTitle').value.trim();
+  if(!title)return showToast('Title daalo!','error');
+  const type=document.getElementById('itemType').value;
+  const data={};
+  fieldConfigs[type].forEach(function(f){const el=document.getElementById('field_'+f.id);if(el)data[f.id]=el.value;});
+  let item;
+  if(editingId){
+    item=Object.assign({},vaultData.find(function(i){return i.id===editingId;}),{title,type,data,updatedAt:Date.now()});
+  }else{
+    item={id:'id_'+Date.now()+'_'+Math.random().toString(36).slice(2),title,type,data,createdAt:Date.now(),updatedAt:Date.now()};
+  }
+  try{
+    await saveToFirebase(item);
+    closeModal('addModal');
+    showToast(editingId?'✅ Update ho gaya!':'✅ Add ho gaya!','success');
+    editingId=null;
+  }catch(e){showToast('❌ Save nahi hua!','error');}
+};
+
+window.deleteItem=async function(id){
+  if(!confirm('Pakka delete karna hai?'))return;
+  await deleteFromFirebase(id);
+  showToast('🗑 Delete ho gaya!','success');
+};
+
+window.deleteCurrentItem=async function(){
+  if(currentDetailId){await deleteItem(currentDetailId);closeDetail();}
+};
+
+window.exportData=function(){
+  const blob=new Blob([JSON.stringify({data:vaultData,exportedAt:new Date().toISOString()},null,2)],{type:'application/json'});
+  const url=URL.createObjectURL(blob);
+  const a=document.createElement('a');a.href=url;a.download='vault_backup_'+new Date().toISOString().split('T')[0]+'.json';a.click();
+  URL.revokeObjectURL(url);showToast('📁 Export ho gaya!','success');
+};
+
+window.importData=async function(event){
+  const file=event.target.files[0];if(!file)return;event.target.value='';
+  const reader=new FileReader();
+  reader.onload=async function(e){
+    try{
+      const bundle=JSON.parse(e.target.result);
+      if(!bundle.data||!Array.isArray(bundle.data))throw new Error('Invalid');
+      if(!confirm('Import karega toh data merge hoga. Pakka?'))return;
+      for(const item of bundle.data){await saveToFirebase(item);}
+      closeModal('exportModal');showToast('✅ Import ho gaya!','success');
+    }catch(err){showToast('❌ Invalid backup file!','error');}
+  };
+  reader.readAsText(file);
+};
+
+window.confirmClearAll=async function(){
+  if(!confirm('SACH MEIN sab delete karna hai?'))return;
+  if(!confirm('Last chance — pakka?'))return;
+  const snap=await getDocs(collection(db,'users',currentUserId,'vault'));
+  for(const d of snap.docs){await deleteDoc(d.ref);}
+  showToast('🗑 Sab clear ho gaya!','success');closeModal('exportModal');
+};
+
+window.renderItems=function(){
+  let items=vaultData.filter(function(i){
+    if(currentFilter!=='all'&&i.type!==currentFilter)return false;
+    if(currentSearch){const q=currentSearch.toLowerCase();return i.title.toLowerCase().includes(q)||JSON.stringify(i.data).toLowerCase().includes(q);}
+    return true;
+  });
+  items.sort(function(a,b){return(b.updatedAt||0)-(a.updatedAt||0);});
+  const grid=document.getElementById('itemsGrid');
+  if(items.length===0){grid.innerHTML='<div class="empty-state" style="grid-column:1/-1"><div class="empty-icon">🔐</div><div class="empty-title">Kuch nahi mila</div><div style="font-size:14px">Pehla item add karo!</div></div>';return;}
+  grid.innerHTML=items.map(function(item){
+    return '<div class="vault-item" onclick="openDetail(\''+item.id+'\')">'+
+      '<div class="item-type-badge">'+(typeIcons[item.type]||'📄')+' '+(typeLabels[item.type]||item.type)+'</div>'+
+      '<div class="item-title">'+esc(item.title)+'</div>'+
+      '<div class="item-preview">'+esc(getPreview(item))+'</div>'+
+      '<div class="item-footer"><div class="item-date">'+formatDate(item.updatedAt)+'</div>'+
+      '<div class="item-actions">'+
+      '<div class="action-btn" onclick="event.stopPropagation();editItem(\''+item.id+'\')">✏️</div>'+
+      '<div class="action-btn danger" onclick="event.stopPropagation();deleteItem(\''+item.id+'\')">🗑</div>'+
+      '</div></div></div>';
+  }).join('');
+};
+
+window.updateStats=function(){
+  const total=vaultData.length;
+  document.getElementById('stat-total').textContent=total;
+  document.getElementById('cnt-all').textContent=total;
+  document.getElementById('cnt-password').textContent=vaultData.filter(function(i){return i.type==='password';}).length;
+  document.getElementById('cnt-note').textContent=vaultData.filter(function(i){return i.type==='note';}).length;
+  document.getElementById('cnt-card').textContent=vaultData.filter(function(i){return i.type==='card';}).length;
+  document.getElementById('cnt-secret').textContent=vaultData.filter(function(i){return i.type==='secret';}).length;
+  document.getElementById('stat-size').textContent=formatBytes(JSON.stringify(vaultData).length);
+  document.getElementById('storageBadge').textContent=total+' items';
+};
+
+window.filterCategory=function(cat,el){
+  currentFilter=cat;
+  document.querySelectorAll('.nav-item').forEach(function(n){n.classList.remove('active');});
+  el.classList.add('active');
+  const titles={all:'Sab Kuch',password:'Passwords',note:'Notes',card:'Cards',secret:'Secrets'};
+  document.getElementById('pageTitle').textContent=titles[cat]||cat;
+  renderItems();
+};
+
+window.searchItems=function(q){currentSearch=q;renderItems();};
+
+window.showAddModal=function(){
+  editingId=null;
+  document.getElementById('modalTitle').textContent='Naya Item Add Karo';
+  document.getElementById('itemTitle').value='';
+  document.getElementById('itemType').value='password';
+  updateFormFields();openModal('addModal');
+};
+
+window.editItem=function(id){
+  const item=vaultData.find(function(i){return i.id===id;});if(!item)return;
+  editingId=id;
+  document.getElementById('modalTitle').textContent='Item Edit Karo';
+  document.getElementById('itemType').value=item.type;
+  document.getElementById('itemTitle').value=item.title;
+  updateFormFields(item.data);openModal('addModal');
+};
+
+window.editCurrentItem=function(){if(currentDetailId)editItem(currentDetailId);};
+
+window.updateFormFields=function(prefill){
+  prefill=prefill||{};
+  const type=document.getElementById('itemType').value;
+  const fields=fieldConfigs[type];
+  document.getElementById('dynamicFields').innerHTML=fields.map(function(f){
+    return '<div class="form-group"><label class="form-label">'+f.label+'</label>'+
+      (f.type==='textarea'
+        ?'<textarea class="form-textarea" id="field_'+f.id+'" placeholder="'+f.placeholder+'">'+esc(prefill[f.id]||'')+'</textarea>'
+        :'<div style="position:relative"><input type="'+f.type+'" class="form-input" id="field_'+f.id+'" placeholder="'+f.placeholder+'" value="'+esc(prefill[f.id]||'')+'">'+
+        (f.type==='password'?'<button class="toggle-pass" style="top:50%;transform:translateY(-50%)" type="button" onclick="togglePass(\'field_'+f.id+'\',this)">👁</button>':'')+
+        '</div>'
+      )+'</div>';
+  }).join('');
+};
+
+window.openDetail=function(id){
+  const item=vaultData.find(function(i){return i.id===id;});if(!item)return;
+  currentDetailId=id;
+  document.getElementById('detailTitleBar').textContent=item.title;
+  const sensitiveFields=['password','cvv','pin','secret'];
+  const fields=fieldConfigs[item.type]||[];
+  let html='<div class="item-type-badge" style="margin-bottom:24px">'+(typeIcons[item.type]||'📄')+' '+(typeLabels[item.type]||item.type)+'</div>'+
+    '<h2 style="font-size:24px;font-weight:700;margin-bottom:28px">'+esc(item.title)+'</h2>';
+  fields.filter(function(f){return item.data&&item.data[f.id];}).forEach(function(f){
+    const sensitive=sensitiveFields.includes(f.id);
+    html+='<div class="detail-field"><div class="detail-field-label">'+f.label+'</div>'+
+      '<div class="detail-field-value"><span class="value-text'+(sensitive?' hidden-value':'')+'" '+(sensitive?'onclick="revealField(this)"':'')+'>'+esc(item.data[f.id])+'</span>'+
+      '<button class="copy-btn" onclick="copyField(\''+esc(item.data[f.id])+'\')">📋</button></div></div>';
+  });
+  html+='<div class="detail-field"><div class="detail-field-label">Last Updated</div><div class="detail-field-value"><span class="value-text">'+new Date(item.updatedAt).toLocaleString('hi-IN')+'</span></div></div>';
+  document.getElementById('detailBody').innerHTML=html;
+  document.getElementById('detailView').style.display='flex';
+};
+
+window.closeDetail=function(){document.getElementById('detailView').style.display='none';currentDetailId=null;};
+window.revealField=function(el){el.classList.toggle('revealed');};
+window.copyField=function(value){
+  try{navigator.clipboard.writeText(value).then(function(){showToast('📋 Copy ho gaya!','success');});}
+  catch(e){const ta=document.createElement('textarea');ta.value=value;document.body.appendChild(ta);ta.select();document.execCommand('copy');document.body.removeChild(ta);showToast('📋 Copy ho gaya!','success');}
+};
+window.openModal=function(id){document.getElementById(id).style.display='flex';};
+window.closeModal=function(id){document.getElementById(id).style.display='none';};
+window.showExportModal=function(){openModal('exportModal');};
+window.togglePass=function(inputId,btn){
+  const input=document.getElementById(inputId);
+  if(input.type==='password'){input.type='text';btn.textContent='🙈';}
+  else{input.type='password';btn.textContent='👁';}
+};
+window.showToast=function(msg,type){
+  const t=document.getElementById('toast');
+  t.textContent=msg;t.className='toast '+(type||'success')+' show';
+  setTimeout(function(){t.className='toast';},2800);
+};
+function showToast(msg,type){window.showToast(msg,type);}
+function getPreview(item){
+  switch(item.type){
+    case 'password':return item.data.username||item.data.url||'••••••••';
+    case 'note':return(item.data.content||'').substring(0,60)+'...';
+    case 'card':return item.data.number?'•••• '+item.data.number.slice(-4):'Card';
+    case 'secret':return'████████ (click to reveal)';
+    default:return'';
+  }
+}
+function formatDate(ts){return new Date(ts).toLocaleDateString('hi-IN',{day:'numeric',month:'short'});}
+function formatBytes(b){if(b>=1048576)return(b/1048576).toFixed(1)+'MB';if(b>=1024)return(b/1024).toFixed(1)+'KB';return b+'B';}
+function esc(str){return String(str||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');}
+document.querySelectorAll('.modal-overlay').forEach(function(o){o.addEventListener('click',function(e){if(e.target===o)o.style.display='none';});});
+</script>
+</body>
+</html>
